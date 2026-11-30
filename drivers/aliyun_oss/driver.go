@@ -309,9 +309,6 @@ func (d *AliyunOSS) Put(ctx context.Context, dstDir model.Obj, s model.FileStrea
 }
 
 func (d *AliyunOSS) GetDirectUploadTools() []string {
-	if !d.EnableDirectUpload {
-		return nil
-	}
 	return []string{"HttpDirect"}
 }
 
@@ -322,8 +319,13 @@ const (
 )
 
 func (d *AliyunOSS) GetDirectUploadInfo(ctx context.Context, _ string, dstDir model.Obj, fileName string, fileSize int64) (any, error) {
-	if !d.EnableDirectUpload {
-		return nil, errs.NotImplement
+	uploadBucket := d.directUploadBucket
+	var fallbackBucket *oss.Bucket
+	if d.EnableDirectUpload {
+		uploadBucket = d.bucket
+		fallbackBucket = d.directUploadBucket
+	} else if uploadBucket == nil {
+		return nil, fmt.Errorf("ESA upload requires direct_upload_host or custom_host when OSS origin direct upload is disabled")
 	}
 	key := getKey(stdpath.Join(dstDir.GetPath(), fileName), false)
 	expireSeconds := int64(time.Hour * time.Duration(d.SignURLExpire) / time.Second)
@@ -355,7 +357,7 @@ func (d *AliyunOSS) GetDirectUploadInfo(ctx context.Context, _ string, dstDir mo
 				oss.AddParam("partNumber", partNumberStr),
 				oss.AddParam("uploadId", imur.UploadID),
 			}
-			partUploadURL, err := d.bucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
+			partUploadURL, err := uploadBucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
 			if err != nil {
 				_ = d.bucket.AbortMultipartUpload(imur)
 				return nil, fmt.Errorf("failed to sign multipart upload part %d URL: %w", i, err)
@@ -365,8 +367,8 @@ func (d *AliyunOSS) GetDirectUploadInfo(ctx context.Context, _ string, dstDir mo
 			}
 
 			partFallbackURL := ""
-			if d.directUploadBucket != nil {
-				fallbackURL, err := d.directUploadBucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
+			if fallbackBucket != nil {
+				fallbackURL, err := fallbackBucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
 				if err == nil {
 					if p := strings.SplitN(fallbackURL, "?", 2); len(p) == 2 {
 						fallbackURL = strings.ReplaceAll(p[0], "%2F", "/") + "?" + p[1]
@@ -407,8 +409,8 @@ func (d *AliyunOSS) GetDirectUploadInfo(ctx context.Context, _ string, dstDir mo
 		oss.ContentType(contentType),
 	}
 
-	// Primary Direct Upload: Direct connection to OSS source station
-	uploadURL, err := d.bucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
+	// Use ESA directly unless uploads to the OSS origin are explicitly enabled.
+	uploadURL, err := uploadBucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign direct upload URL: %w", err)
 	}
@@ -424,9 +426,9 @@ func (d *AliyunOSS) GetDirectUploadInfo(ctx context.Context, _ string, dstDir mo
 		},
 	}
 
-	// Secondary Fallback Upload: If direct connection is slow or fails, client directly switches to ESA / accelerated host
-	if d.directUploadBucket != nil {
-		fallbackURL, err := d.directUploadBucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
+	// Origin uploads can fall back to ESA without relaying file data through OpenList.
+	if fallbackBucket != nil {
+		fallbackURL, err := fallbackBucket.SignURL(key, oss.HTTPPut, expireSeconds, options...)
 		if err == nil {
 			if parts := strings.SplitN(fallbackURL, "?", 2); len(parts) == 2 {
 				fallbackURL = strings.ReplaceAll(parts[0], "%2F", "/") + "?" + parts[1]
